@@ -264,8 +264,23 @@ def _scan(t: str, first=None, gap: int = 0):
     return qs
 
 
-def _valid(qs) -> bool:
-    return bool(qs) and all(len(q["o"]) >= 2 and q["t"] for q in qs)
+def _valid(qs, lenient: bool = False) -> bool:
+    if not qs:
+        return False
+    good = sum(1 for q in qs if len(q["o"]) >= 2 and q["t"])
+    if lenient:  # ayrim savollarda variant topilmasa ham, qolganlarini olamiz
+        return good >= 2 and good >= len(qs) * 0.6 and all(q["t"] for q in qs)
+    return good == len(qs)
+
+
+def _flag_bad(qs):
+    """Variantsiz savollar yozma savol deb belgilanadi (javobi egasidan so'raladi)."""
+    for q in qs:
+        if len(q["o"]) < 2:
+            q["o"] = {}
+            q["w"] = 1
+            q["a"] = ""
+    return qs
 
 
 def _first_number(t: str):
@@ -275,7 +290,7 @@ def _first_number(t: str):
     return None
 
 
-def _parse_joined(text: str):
+def _parse_joined(text: str, lenient: bool = False):
     t = normalize_text(text)
     starts = [1]
     for m in TOKEN_RE.finditer(t):
@@ -287,7 +302,7 @@ def _parse_joined(text: str):
     for first in starts:
         for gap in (0, 3):
             qs = _scan(t, first, gap)
-            if _valid(qs) and (best is None or len(qs) > len(best)):
+            if _valid(qs, lenient) and (best is None or len(qs) > len(best)):
                 best = qs
     if not best:
         return None
@@ -296,7 +311,7 @@ def _parse_joined(text: str):
     return best
 
 
-def _parse_parts(parts):
+def _parse_parts(parts, lenient: bool = False):
     """Har bir xabarni alohida tekshiradi: undagi birinchi raqam — o'sha savolning raqami."""
     allq = []
     for part in parts:
@@ -308,7 +323,7 @@ def _parse_parts(parts):
         if not qs:
             return None
         allq.extend(qs)
-    if not _valid(allq):
+    if not _valid(allq, lenient):
         return None
     for i, q in enumerate(allq, 1):
         q["q"] = i
@@ -316,7 +331,7 @@ def _parse_parts(parts):
     return allq
 
 
-def parse_quiz(text: str, parts=None):
+def parse_quiz(text: str, parts=None, lenient: bool = False):
     """
     Savollarni matndan ajratadi. Savol — raqam (7. yoki 7)), variant — KATTA lotin harfi
     (A) yoki A.), kichik harf variant hisoblanmaydi. Qatorlarga bo'lingan ham, bir qatorda
@@ -324,11 +339,13 @@ def parse_quiz(text: str, parts=None):
     savollar yuborilish tartibida 1 dan qayta raqamlanadi. Agar har bir savol alohida
     xabarda yuborilgan bo'lsa (parts), har xabardagi birinchi raqam shu savol raqami hisoblanadi.
     """
-    best = _parse_joined(text)
+    best = _parse_joined(text, lenient)
     if parts and len(parts) > 1:
-        alt = _parse_parts(parts)
+        alt = _parse_parts(parts, lenient)
         if alt and (best is None or len(alt) > len(best)):
             best = alt
+    if best and lenient:
+        _flag_bad(best)
     return best
 
 
@@ -1988,6 +2005,9 @@ def extras_text(qs) -> str:
     wq = [str(q["q"]) for q in qs if q.get("w")]
     iq = [str(q["q"]) for q in qs if q.get("img")]
     t = f"🧩 <b>Qo'shimchalar</b>\nSavollar: {len(qs)} ta"
+    bad = [str(q["q"]) for q in qs if q.get("w") and not q.get("a")]
+    if bad:
+        t += f"\n⚠️ Variantlari topilmagan savollar: {', '.join(bad)} — javobini yozma savol sifatida kiriting"
     if iq:
         t += "\n🖼 Rasmli savollar: " + ", ".join(iq)
     if wq:
@@ -1998,6 +2018,15 @@ def extras_text(qs) -> str:
 async def show_extras(msg: Message, state: FSMContext, note: str = ""):
     data = await state.get_data()
     qs = json.loads(data["questions"])
+    empty = next((q for q in qs if q.get("w") and not q.get("a")), None)
+    if empty:  # variantsiz savol — yozma savol deb olinadi, javobi so'raladi
+        await state.update_data(wr_n=empty["q"], wr_t=empty["t"])
+        await state.set_state(Create.wr_ans)
+        return await msg.answer(
+            (note + "\n\n" if note else "")
+            + f"✍️ <b>{empty['q']}-savol</b> variantsiz, shuning uchun <b>yozma savol</b> qilindi:\n<i>{html.escape(empty['t'][:200])}</i>\n\n"
+            "Endi <b>to'g'ri javobni</b> yuboring. Harf va sonlar hammasi <b>KATTA</b> harfda bo'lsin (masalan: <code>ABC 12</code>)."
+        )
     await state.set_state(Create.extras)
     await msg.answer((note + "\n\n" if note else "") + extras_text(qs), reply_markup=extras_kb())
 
@@ -2007,6 +2036,13 @@ async def go_key(msg: Message, state: FSMContext):
     qs = json.loads(data["questions"]) if data.get("questions") else []
     mcq = [q["q"] for q in qs if not q.get("w")]
     wnums = [q["q"] for q in qs if q.get("w")]
+    empty = [q["q"] for q in qs if q.get("w") and not q.get("a")]
+    if empty:
+        return await show_extras(
+            msg, state,
+            f"⚠️ {', '.join(map(str, empty))}-savolda variantlar topilmadi. «✍️ Yozma savol qo'shish» orqali shu raqam bilan "
+            "javobini yuboring (yoki matnni tuzatib, testni qaytadan yarating).",
+        )
     if qs and not mcq:  # hammasi yozma savol — kalit kerak emas
         await state.update_data(key=encode_key({n: "#" for n in wnums}))
         await state.set_state(Create.minutes)
@@ -2088,7 +2124,7 @@ async def create_file_step(m: Message, state: FSMContext, bot: Bot):
             buf = io.BytesIO()
             await bot.download(doc.file_id, destination=buf)
             text = docx_to_text(buf.getvalue())
-            qs = parse_quiz(text) if text else None
+            qs = (parse_quiz(text) or parse_quiz(text, lenient=True)) if text else None
         except Exception:
             text = None
         if qs:
@@ -2133,7 +2169,7 @@ async def text_done(c: CallbackQuery, state: FSMContext):
     if not parts:
         return await c.answer("Avval matn yuboring", show_alert=True)
     body = "\n".join(parts)
-    qs = parse_quiz(body, parts)
+    qs = parse_quiz(body, parts) or parse_quiz(body, parts, lenient=True)
     if qs:
         await state.update_data(
             kind="quiz", body=body, file_id="", questions=json.dumps(qs, ensure_ascii=False)
