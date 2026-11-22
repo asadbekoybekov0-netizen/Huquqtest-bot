@@ -372,10 +372,28 @@ def diagnose_quiz(text: str) -> str:
     return "\n".join(out)
 
 
-def qdata_for(test):
+def qdata_raw(test):
     if test["kind"] != "quiz" or not test["questions"]:
         return None
     return json.loads(test["questions"])
+
+
+def qdata_for(test):
+    """Yechuvchiga yuboriladigan savollar: to'g'ri yozma javob va rasm file_id yashiriladi."""
+    raw = qdata_raw(test)
+    if raw is None:
+        return None
+    out = []
+    for x in raw:
+        y = {k: v for k, v in x.items() if k not in ("a", "img")}
+        if x.get("img"):
+            y["img"] = True
+        out.append(y)
+    return out
+
+
+def norm_ans(sv: str) -> str:
+    return " ".join(str(sv or "").split())
 
 
 def docx_to_text(data: bytes):
@@ -442,7 +460,9 @@ def finalize(code: str, uid: int, kicked: bool = False):
 
     key = decode_key(test["answer_key"])
     given = {int(k): v for k, v in json.loads(att["answers"] or "{}").items()}
-    correct = sum(1 for n, l in key.items() if given.get(n) == l)
+    wans = {x["q"]: norm_ans(x.get("a")) for x in (qdata_raw(test) or []) if x.get("w")}
+    key = {n: (wans.get(n, "") if n in wans else l) for n, l in key.items()}
+    correct = sum(1 for n, l in key.items() if given.get(n) == l and l)
     total = len(key)
     score = max(0, correct - pen * PENALTY)
     wrong = [
@@ -785,6 +805,36 @@ async def api_file(request):
     return web.Response(body=data, content_type="application/octet-stream")
 
 
+async def api_qimg(request):
+    d = await read_body(request)
+    uid, _ = auth(d)
+    code = str(d.get("code", "")).upper()
+    test, att = get_test(code), get_attempt(code, uid)
+    if not test or not att:
+        raise web.HTTPForbidden(text="Ruxsat yo'q")
+    if att["finished"] and att["result"] and json.loads(att["result"]).get("kicked"):
+        raise web.HTTPForbidden(text="Ruxsat yo'q")
+    try:
+        q = int(d.get("q"))
+    except Exception:
+        raise web.HTTPBadRequest(text="Noto'g'ri savol")
+    fid = next((x.get("img") for x in (qdata_raw(test) or []) if x["q"] == q), None)
+    if not fid:
+        raise web.HTTPNotFound(text="Rasm yo'q")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "img_" + hashlib.md5(fid.encode()).hexdigest())
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            data = f.read()
+    else:
+        buf = io.BytesIO()
+        await request.app["bot"].download(fid, destination=buf)
+        data = buf.getvalue()
+        with open(path, "wb") as f:
+            f.write(data)
+    return web.Response(body=data, content_type="image/jpeg")
+
+
 async def api_answer(request):
     d = await read_body(request)
     uid, _ = auth(d)
@@ -798,9 +848,15 @@ async def api_answer(request):
         q = int(d.get("q"))
     except Exception:
         raise web.HTTPBadRequest(text="Noto'g'ri savol")
-    a = str(d.get("a", "")).lower()[:1]
     if q not in key:
         raise web.HTTPBadRequest(text="Noto'g'ri savol")
+    wset = {x["q"] for x in (qdata_raw(test) or []) if x.get("w")}
+    if q in wset:
+        a = norm_ans(d.get("a", ""))[:200]
+        if a and a != a.upper():
+            raise web.HTTPBadRequest(text="Javobni faqat KATTA harflarda yozing")
+    else:
+        a = str(d.get("a", "")).lower()[:1]
     ans = json.loads(att["answers"] or "{}")
     if a:
         ans[str(q)] = a
@@ -957,6 +1013,7 @@ def make_web(bot: Bot) -> web.Application:
             web.post("/api/start", api_start),
             web.post("/api/file", api_file),
             web.post("/api/answer", api_answer),
+            web.post("/api/qimg", api_qimg),
             web.post("/api/leave", api_leave),
             web.post("/api/back", api_back),
             web.post("/api/submit", api_submit),
@@ -1020,6 +1077,16 @@ main{padding-bottom:90px}
 .qtools{display:flex;gap:6px}
 .tbtn{min-width:34px;height:32px;padding:0 8px;border-radius:10px;border:1px solid var(--qline);background:var(--qcard);color:var(--qtx);font-weight:700;font-size:13px}
 .tbtn.on{background:#fff4d6;border-color:#f5a623;color:#9a6200}
+.qimgbox{margin:0 0 14px}
+.qimgbox img{display:block;max-width:100%;max-height:60vh;margin:0 auto;border-radius:14px;border:1px solid var(--qline)}
+.winp{width:100%;box-sizing:border-box;min-height:72px;border:2px solid var(--qline);border-radius:16px;padding:12px 14px;font-size:17px;font-family:inherit;background:var(--qcard);color:var(--qtx);resize:vertical;text-transform:none}
+.winp:focus{outline:none;border-color:var(--pri)}
+.wst{min-height:20px;margin:6px 2px 10px;font-size:13px;color:#8a8fb0}
+.wst.bad{color:#e53935}
+.wst.ok{color:#2e8b3a}
+.wans{padding:10px 14px;border-radius:14px;margin-bottom:8px;font-weight:600;word-break:break-word}
+.wans.good{background:var(--goodbg);border:2px solid #4db35a}
+.wans.bad{background:var(--badbg);border:2px solid #e53935}
 .qtext{font-weight:700;font-size:var(--fs,18px);line-height:1.45;white-space:pre-wrap;word-wrap:break-word;margin-bottom:16px}
 .opt{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:var(--qcard);border:2px solid var(--qline);border-radius:18px;padding:12px 14px;margin-bottom:10px;font-size:16px;color:var(--qtx);font-family:inherit;transition:transform .12s,border-color .15s,background .15s}
 .opt:active{transform:scale(.985)}
@@ -1133,6 +1200,7 @@ footer{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1p
   <div class="qcard" id="q-card">
     <div class="qtop"><div class="qnum" id="q-num"></div><div class="qtools"><button class="tbtn" id="t-small">A−</button><button class="tbtn" id="t-big">A+</button><button class="tbtn" id="t-flag">🚩</button></div></div>
     <div class="qtext" id="q-text"></div>
+    <div class="qimgbox hidden" id="q-imgbox"><img id="q-img" alt=""></div>
     <div id="q-opts"></div>
     <div class="qnav"><button class="nbtn" id="q-prev">Oldingi</button><button class="nbtn pri" id="q-next">Keyingi</button></div>
   </div>
@@ -1434,6 +1502,7 @@ function showResult(r) {
 
 async function submit(auto) {
   if (finished) return;
+  try { await flushW(); } catch (e) {}
   const go = async () => {
     try { const r = await api("/api/submit"); showResult(r.result); }
     catch (e) { toast(e.message); }
@@ -1493,7 +1562,7 @@ function prepOrder() {
   });
 }
 function applyFs() { document.documentElement.style.setProperty("--fs", fs + "px"); }
-function go(i) { if (i < 0 || i >= SEQ.length) return; cur = i; renderQuiz(true); window.scrollTo(0, 0); }
+function go(i) { if (i < 0 || i >= SEQ.length) return; flushW(); cur = i; renderQuiz(true); window.scrollTo(0, 0); }
 function buildQuiz() {
   QD = {}; S.qdata.forEach(x => { QD[x.q] = x; });
   prepOrder();
@@ -1524,7 +1593,9 @@ function renderQuiz(anim) {
   $("q-text").textContent = item.t;
   if (anim) { const c = $("q-card"); c.classList.remove("slide"); void c.offsetWidth; c.classList.add("slide"); }
   const box = $("q-opts"); box.innerHTML = "";
-  PERM[q].forEach((l, i) => {
+  if (anim !== false) loadQImg(q);
+  if (item.w) renderWritten(box, q);
+  else PERM[q].forEach((l, i) => {
     const b = optEl("button", String.fromCharCode(97 + i), item.o[l], answers[q] === l ? "sel" : "");
     b.onclick = () => choose(l);
     box.appendChild(b);
@@ -1532,6 +1603,9 @@ function renderQuiz(anim) {
   $("t-flag").classList.toggle("on", !!flags[q]);
   $("q-prev").disabled = cur === 0;
   $("q-next").textContent = cur === SEQ.length - 1 ? "Yakunlash" : "Keyingi";
+  renderGrid();
+}
+function renderGrid() {
   const g = $("q-grid"); g.innerHTML = "";
   SEQ.forEach((n, i) => {
     const b = document.createElement("button");
@@ -1548,15 +1622,78 @@ function renderQuiz(anim) {
   if (all && !allShown) { allShown = true; haptic("success"); }
   if (!all) allShown = false;
 }
+const IMGC = {};
+async function loadQImg(q) {
+  const box = $("q-imgbox"), im = $("q-img");
+  if (!qItem(q).img) { box.classList.add("hidden"); im.removeAttribute("src"); return; }
+  box.classList.remove("hidden");
+  if (IMGC[q]) { im.src = IMGC[q]; return; }
+  im.removeAttribute("src");
+  try {
+    const r = await post("/api/qimg", {q: q});
+    if (!r.ok) throw new Error("img");
+    IMGC[q] = URL.createObjectURL(await r.blob());
+    if (SEQ[cur] === q) im.src = IMGC[q];
+  } catch (e) { toast("Rasm yuklanmadi"); }
+}
+function normW(v) { return String(v || "").split(/\s+/).filter(Boolean).join(" "); }
+let wT = 0, wPending = null;
+function saveW(q, v) {
+  if (v) answers[q] = v; else delete answers[q];
+  renderGrid();
+  const st = $("w-st");
+  return api("/api/answer", {q: q, a: v}).then(() => {
+    if (st && SEQ[cur] === q) { st.textContent = v ? "✅ Saqlandi" : ""; st.className = "wst ok"; }
+  }).catch(e => {
+    if (String(e.message).indexOf("expired") >= 0) submit(true);
+    else if (st && SEQ[cur] === q) { st.textContent = "⚠️ " + e.message; st.className = "wst bad"; }
+  });
+}
+function flushW() {
+  if (!wPending) return Promise.resolve();
+  clearTimeout(wT);
+  const p = wPending; wPending = null;
+  return saveW(p.q, p.v);
+}
+function renderWritten(box, q) {
+  const inp = document.createElement("textarea");
+  inp.className = "winp"; inp.rows = 2; inp.value = answers[q] || "";
+  inp.placeholder = "Javobni KATTA harflarda yozing";
+  inp.setAttribute("autocapitalize", "characters"); inp.setAttribute("autocomplete", "off");
+  inp.setAttribute("autocorrect", "off"); inp.spellcheck = false;
+  const st = document.createElement("div"); st.className = "wst"; st.id = "w-st";
+  st.textContent = answers[q] ? "✅ Saqlangan javob" : "Faqat KATTA harf va sonlar bilan yozing";
+  inp.oninput = () => {
+    clearTimeout(wT);
+    const v = normW(inp.value);
+    if (v && v !== v.toUpperCase()) {
+      wPending = null;
+      st.textContent = "⚠️ Faqat KATTA harflarda yozing — javob saqlanmadi"; st.className = "wst bad"; return;
+    }
+    st.textContent = v ? "⏳ Saqlanmoqda..." : ""; st.className = "wst";
+    wPending = {q: q, v: v};
+    wT = setTimeout(flushW, 500);
+  };
+  box.appendChild(inp); box.appendChild(st);
+}
 function choose(l) {
   const q = SEQ[cur];
   const nv = answers[q] === l ? "" : l;
   if (nv) answers[q] = nv; else delete answers[q];
-  renderQuiz();
+  renderQuiz(false);
   api("/api/answer", {q: q, a: nv}).catch(e => {
     if (String(e.message).indexOf("expired") >= 0) submit(true);
     else toast("Javob saqlanmadi, qayta bosing");
   });
+}
+function item0(q) { return qItem(q); }
+async function loadImgInto(q, im) {
+  if (IMGC[q]) { im.src = IMGC[q]; return; }
+  try {
+    const r = await post("/api/qimg", {q: q});
+    if (!r.ok) return;
+    IMGC[q] = URL.createObjectURL(await r.blob()); im.src = IMGC[q];
+  } catch (e) {}
 }
 function renderReviewQuiz(onlyWrong) {
   const box = $("rv-ans"); box.innerHTML = ""; box.className = "qwrap";
@@ -1565,7 +1702,7 @@ function renderReviewQuiz(onlyWrong) {
   SEQ.forEach((q, i) => {
     const x = byQ[q];
     if (!x) return;
-    const ok = x.given === x.right;
+    const ok = item0(q).w ? normW(x.given) === normW(x.right) && !!x.given : x.given === x.right;
     if (onlyWrong && ok) return;
     const item = qItem(q);
     shown++;
@@ -1573,9 +1710,15 @@ function renderReviewQuiz(onlyWrong) {
     const n = document.createElement("div"); n.className = "qnum"; n.textContent = (i + 1) + "-savol  " + (ok ? "✅" : "❌");
     const t = document.createElement("div"); t.className = "qtext"; t.textContent = item.t;
     card.appendChild(n); card.appendChild(t);
-    PERM[q].forEach((l, k) => {
+    if (item.w) {
+      const a1 = document.createElement("div"); a1.className = "wans " + (ok ? "good" : "bad");
+      a1.textContent = "Sizning javobingiz: " + (x.given || "—");
+      card.appendChild(a1);
+      if (!ok) { const a2 = document.createElement("div"); a2.className = "wans good"; a2.textContent = "To'g'ri javob: " + x.right; card.appendChild(a2); }
+    } else PERM[q].forEach((l, k) => {
       card.appendChild(optEl("div", String.fromCharCode(97 + k), item.o[l], l === x.right ? "good" : (l === x.given ? "bad" : "")));
     });
+    if (item.img) { const im = document.createElement("img"); im.alt = ""; im.style.cssText = "max-width:100%;border-radius:12px;margin:8px 0"; card.insertBefore(im, card.children[2] || null); loadImgInto(q, im); }
     if (!x.given) {
       const m = document.createElement("div"); m.style.color = "#8a8fb0"; m.textContent = "Javob berilmagan";
       card.appendChild(m);
@@ -1800,6 +1943,11 @@ function stopCam() {
 class Create(StatesGroup):
     title = State()
     file = State()
+    extras = State()
+    img_q = State()
+    img_photo = State()
+    wr_q = State()
+    wr_ans = State()
     key = State()
     minutes = State()
 
@@ -1817,6 +1965,61 @@ menu_kb = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+EXTRA_STATES = (Create.extras, Create.img_q, Create.img_photo, Create.wr_q, Create.wr_ans)
+
+
+def extras_kb():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🖼 Rasm qo'shish", callback_data="x:img")],
+            [InlineKeyboardButton(text="✍️ Yozma savol qo'shish", callback_data="x:wr")],
+            [InlineKeyboardButton(text="✅ Shunday qabul qilish", callback_data="x:ok")],
+        ]
+    )
+
+
+def back_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Orqaga", callback_data="x:back")]])
+
+
+def extras_text(qs) -> str:
+    wq = [str(q["q"]) for q in qs if q.get("w")]
+    iq = [str(q["q"]) for q in qs if q.get("img")]
+    t = f"🧩 <b>Qo'shimchalar</b>\nSavollar: {len(qs)} ta"
+    if iq:
+        t += "\n🖼 Rasmli savollar: " + ", ".join(iq)
+    if wq:
+        t += "\n✍️ Yozma savollar: " + ", ".join(wq)
+    return t + "\n\nKerak bo'lsa qo'shing, bo'lmasa «✅ Shunday qabul qilish» ni bosing."
+
+
+async def show_extras(msg: Message, state: FSMContext, note: str = ""):
+    data = await state.get_data()
+    qs = json.loads(data["questions"])
+    await state.set_state(Create.extras)
+    await msg.answer((note + "\n\n" if note else "") + extras_text(qs), reply_markup=extras_kb())
+
+
+async def go_key(msg: Message, state: FSMContext):
+    data = await state.get_data()
+    qs = json.loads(data["questions"]) if data.get("questions") else []
+    mcq = [q["q"] for q in qs if not q.get("w")]
+    wnums = [q["q"] for q in qs if q.get("w")]
+    if qs and not mcq:  # hammasi yozma savol — kalit kerak emas
+        await state.update_data(key=encode_key({n: "#" for n in wnums}))
+        await state.set_state(Create.minutes)
+        return await msg.answer("⏱ <b>4/4-qadam</b>\nTest necha daqiqa davom etadi? (raqam)")
+    await state.set_state(Create.key)
+    note = ""
+    if wnums:
+        note = (
+            f"\n\n✍️ Yozma savollar ({', '.join(map(str, wnums))}) uchun kalit kerak emas. "
+            f"Faqat test savollari ({len(mcq)} ta) javoblarini yuboring: "
+            "ketma-ket (abcd...) yoki raqam bilan (1a 2b ...)."
+        )
+    await msg.answer(KEY_PROMPT + note)
 
 
 KEY_PROMPT = (
@@ -1892,10 +2095,8 @@ async def create_file_step(m: Message, state: FSMContext, bot: Bot):
             await state.update_data(
                 file_id=doc.file_id, kind="quiz", body=text, questions=json.dumps(qs, ensure_ascii=False)
             )
-            await state.set_state(Create.key)
-            return await m.answer(
-                "📄 Word fayldan savollar o'qildi.\n" + quiz_note(qs) + "\nHar biri alohida sahifada ko'rsatiladi.\n\n" + KEY_PROMPT
-            )
+            await m.answer("📄 Word fayldan savollar o'qildi.\n" + quiz_note(qs) + "\nHar biri alohida sahifada ko'rsatiladi.")
+            return await show_extras(m, state)
         extra = ("\n\n" + diagnose_quiz(text)) if text else ""
         await m.answer(
             "ℹ️ Word fayldan savollarni ajratib bo'lmadi (raqam va harflar avtomatik ro'yxat bo'lishi mumkin). "
@@ -1938,6 +2139,8 @@ async def text_done(c: CallbackQuery, state: FSMContext):
             kind="quiz", body=body, file_id="", questions=json.dumps(qs, ensure_ascii=False)
         )
         await c.message.answer(quiz_note(qs) + "\nHar biri alohida sahifada ko'rsatiladi.")
+        await c.answer()
+        return await show_extras(c.message, state)
     else:
         await state.update_data(kind="text", body=body, file_id="", questions=None)
         await c.message.answer(
@@ -1953,6 +2156,109 @@ async def create_file_wrong(m: Message):
     await m.answer("Iltimos, fayl (PDF yoki .docx) yoki oddiy matn yuboring.")
 
 
+@router.callback_query(F.data.startswith("x:"), StateFilter(*EXTRA_STATES))
+async def extras_cb(c: CallbackQuery, state: FSMContext):
+    act = c.data[2:]
+    await c.answer()
+    if act == "ok":
+        await c.message.edit_reply_markup(reply_markup=None)
+        return await go_key(c.message, state)
+    if act == "back":
+        return await show_extras(c.message, state)
+    if act == "img":
+        await state.set_state(Create.img_q)
+        return await c.message.answer("🖼 Qaysi savolga rasm qo'shamiz? Savol raqamini yuboring (masalan: 5).", reply_markup=back_kb())
+    if act == "wr":
+        await state.set_state(Create.wr_q)
+        return await c.message.answer(
+            "✍️ <b>Yozma savol</b>\nSavolni raqami bilan yuboring:\n<code>5. Savol matni</code>\n\n"
+            "Bu raqamda savol bo'lsa, u yozma savolga almashtiriladi; bo'lmasa yangi savol qo'shiladi. "
+            "Yechuvchi variantlar o'rniga javobni o'zi yozadi.",
+            reply_markup=back_kb(),
+        )
+
+
+@router.message(Create.img_q, F.text)
+async def img_q_step(m: Message, state: FSMContext):
+    data = await state.get_data()
+    qs = json.loads(data["questions"])
+    t = m.text.strip()
+    if not t.isdigit() or int(t) not in {q["q"] for q in qs}:
+        return await m.answer("❌ Bunday raqamli savol yo'q. Savol raqamini yuboring.", reply_markup=back_kb())
+    await state.update_data(img_target=int(t))
+    await state.set_state(Create.img_photo)
+    await m.answer(f"📷 {t}-savol uchun rasmni yuboring.", reply_markup=back_kb())
+
+
+async def _save_img(m: Message, state: FSMContext, fid: str):
+    data = await state.get_data()
+    qs = json.loads(data["questions"])
+    n = data.get("img_target")
+    for q in qs:
+        if q["q"] == n:
+            q["img"] = fid
+    await state.update_data(questions=json.dumps(qs, ensure_ascii=False))
+    await show_extras(m, state, f"✅ Rasm {n}-savolga qo'shildi.")
+
+
+@router.message(Create.img_photo, F.photo)
+async def img_photo_step(m: Message, state: FSMContext):
+    await _save_img(m, state, m.photo[-1].file_id)
+
+
+@router.message(Create.img_photo, F.document)
+async def img_doc_step(m: Message, state: FSMContext):
+    if not (m.document.mime_type or "").startswith("image/"):
+        return await m.answer("❌ Rasm yuboring.", reply_markup=back_kb())
+    await _save_img(m, state, m.document.file_id)
+
+
+@router.message(Create.img_photo)
+async def img_photo_wrong(m: Message):
+    await m.answer("❌ Rasm yuboring (surat sifatida).", reply_markup=back_kb())
+
+
+@router.message(Create.wr_q, F.text)
+async def wr_q_step(m: Message, state: FSMContext):
+    data = await state.get_data()
+    qs = json.loads(data["questions"])
+    mt = re.match(r"^\s*(\d{1,3})\s*[.)]\s*(.+)$", m.text, re.S)
+    if mt:
+        n, txt = int(mt.group(1)), mt.group(2).strip()
+    else:
+        n, txt = max([q["q"] for q in qs] or [0]) + 1, m.text.strip()
+    if not txt:
+        return await m.answer("❌ Savol matni bo'sh.", reply_markup=back_kb())
+    await state.update_data(wr_n=n, wr_t=txt[:2000])
+    await state.set_state(Create.wr_ans)
+    await m.answer(
+        f"✍️ {n}-savol qabul qilindi.\nEndi <b>to'g'ri javobni</b> yuboring. "
+        "Harf va sonlar hammasi <b>KATTA</b> harfda bo'lsin (masalan: <code>ABC 12</code>). "
+        "Yechuvchi ham faqat KATTA harfda yozsa qabul qilinadi.",
+        reply_markup=back_kb(),
+    )
+
+
+@router.message(Create.wr_ans, F.text)
+async def wr_ans_step(m: Message, state: FSMContext):
+    a = norm_ans(m.text)[:200]
+    if not a:
+        return await m.answer("❌ Javob bo'sh.", reply_markup=back_kb())
+    if a != a.upper():
+        return await m.answer("❌ Javob faqat KATTA harflarda bo'lishi kerak. Qayta yuboring.", reply_markup=back_kb())
+    data = await state.get_data()
+    qs = json.loads(data["questions"])
+    n = data["wr_n"]
+    old = next((q for q in qs if q["q"] == n), None)
+    item = {"q": n, "t": data["wr_t"], "o": {}, "w": 1, "a": a}
+    if old and old.get("img"):
+        item["img"] = old["img"]
+    qs = [q for q in qs if q["q"] != n] + [item]
+    qs.sort(key=lambda q: q["q"])
+    await state.update_data(questions=json.dumps(qs, ensure_ascii=False))
+    await show_extras(m, state, f"✅ {n}-savol yozma savol sifatida qo'shildi.")
+
+
 @router.message(Create.key, F.text)
 async def create_key(m: Message, state: FSMContext):
     key = parse_answers(m.text)
@@ -1961,15 +2267,21 @@ async def create_key(m: Message, state: FSMContext):
     data = await state.get_data()
     if data.get("questions"):
         qs = json.loads(data["questions"])
-        if set(key.keys()) != {q["q"] for q in qs}:
+        mcq = sorted(q["q"] for q in qs if not q.get("w"))
+        wnums = [q["q"] for q in qs if q.get("w")]
+        if wnums and sorted(key.keys()) == list(range(1, len(mcq) + 1)) and mcq != sorted(key.keys()):
+            key = {mcq[i]: key[i + 1] for i in range(len(mcq))}  # ketma-ket kalit: yozma savollar o'tkaziladi
+        if set(key.keys()) != set(mcq):
             return await m.answer(
-                f"⚠️ Matnda {len(qs)} ta savol bor, kalitda esa {len(key)} ta javob. Kalitni qayta yuboring."
+                f"⚠️ Test savollari {len(mcq)} ta, kalitda esa {len(key)} ta javob. Kalitni qayta yuboring."
             )
         for q in qs:
-            if key[q["q"]] not in q["o"]:
+            if not q.get("w") and key[q["q"]] not in q["o"]:
                 return await m.answer(
                     f"⚠️ {q['q']}-savolda «{key[q['q']].upper()}» varianti yo'q. Kalitni qayta yuboring."
                 )
+        key = dict(key)
+        key.update({n: "#" for n in wnums})
     await state.update_data(key=encode_key(key))
     await state.set_state(Create.minutes)
     await m.answer(f"✅ {len(key)} ta javob qabul qilindi.\n\n⏱ <b>4/4-qadam</b>\nTest necha daqiqa davom etadi? (raqam)")
