@@ -227,7 +227,27 @@ def _scan(t: str, first=None, gap: int = 0):
     Yangi savol faqat oldingi savolda kamida 2 ta variant bo'lgandan keyin boshlanadi.
     """
     qs, cur, last = [], None, None
-    kind, start = None, 0
+    kind, start, qstart, run_ls = None, 0, 0, False
+
+    def at_line_start(pos):
+        k = pos
+        while k > 0 and t[k - 1] in " \t":
+            k -= 1
+        return k == 0 or t[k - 1] == "\n"
+    toks = list(TOKEN_RE.finditer(t))
+
+    def chain_len(idx):
+        """toks[idx] — 'A'. Undan keyin B, C, D... ketma-ket nechta kelishini sanaydi (keyingi savolgacha)."""
+        want, cnt = "B", 1
+        for mm in toks[idx + 1:]:
+            if mm.group(1) is not None:
+                if last is not None and int(mm.group(1)) == last + 1:
+                    break
+                continue
+            if mm.group(2) == want:
+                cnt += 1
+                want = chr(ord(want) + 1)
+        return cnt
 
     def close(end):
         chunk = t[start:end]
@@ -236,7 +256,7 @@ def _scan(t: str, first=None, gap: int = 0):
         elif kind:
             cur["o"][kind] = _clean(chunk)
 
-    for m in TOKEN_RE.finditer(t):
+    for ti, m in enumerate(toks):
         num, let = m.group(1), m.group(2)
         if num is not None:
             n = int(num)
@@ -251,11 +271,22 @@ def _scan(t: str, first=None, gap: int = 0):
                 qs.append(cur)
                 last = n
                 kind, start = "q", m.end()
+                qstart = m.end()
             continue
         if cur is None:
             continue
+        new_ls = at_line_start(m.start())
+        if (let == "A" and cur["n"] >= 1 and not (run_ls and not new_ls)
+                and not (run_ls and new_ls) and chain_len(ti) >= cur["n"]):
+            # savol matnining o'zida "A." / "B." uchragan: haqiqiy variantlar keyinroq boshlanadi
+            kind, start = "q", qstart
+            close(m.start())
+            cur["o"] = {}
+            cur["n"] = 0
         expect = chr(ord("a") + cur["n"])
         if let == expect.upper():  # faqat KATTA harf
+            if cur["n"] == 0:
+                run_ls = new_ls
             close(m.start())
             cur["n"] += 1
             kind, start = expect, m.end()
