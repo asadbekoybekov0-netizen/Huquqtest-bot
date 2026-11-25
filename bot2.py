@@ -188,10 +188,10 @@ def parse_answers(text: str) -> dict:
     return {i + 1: l for i, l in enumerate(re.findall(r"[a-z]", text))}
 
 
-# Raqam belgisi (savol tartibi) yoki KATTA harf belgisi (variant): "7." / "№7." / "7-savol" / "A." / "B)" / "C,"
+# Savol belgisi: raqamdan keyin NUQTA ("7." / "№7."). Variant belgisi: KATTA harfdan keyin nuqta yoki qavs ("A." / "B)")
 TOKEN_RE = re.compile(
-    r"(?<!\d)(?:№\s*|#\s*)?(\d{1,3})\s*(?:[.)]|-\s*[Ss]avol\s*[.:)]?)(?!\d)"
-    r"|(?<![A-Za-z0-9'ʻʼ’`])([A-J])\s*[.),]"
+    r"(?<!\d)(?:№\s*|#\s*)?(\d{1,3})\s*\.(?!\d)"
+    r"|(?<![A-Za-z0-9'ʻʼ’`])([A-J])\s*[.)]"
 )
 _PUNCT = str.maketrans({"）": ")", "．": ".", "。": ".", "：": ":", "，": ",", "․": ".", "﹒": ".", "‧": "."})
 _LOOK = str.maketrans("АВСЕ", "ABCE")
@@ -204,7 +204,7 @@ def normalize_text(text: str) -> str:
     t = re.sub(r"[\u200b-\u200f\u2060\ufeff\u00ad]", "", t)
     t = t.translate(_PUNCT)
     # variant belgisi o'rnidagi kirill А, В, С, Е ("А)" "В." ...) lotinchaga o'giriladi
-    t = re.sub(r"(?<![\w'ʻʼ’])([АВСЕ])(?=\s*[.),])", lambda m: m.group(1).translate(_LOOK), t)
+    t = re.sub(r"(?<![\w'ʻʼ’])([АВСЕ])(?=\s*[.)])", lambda m: m.group(1).translate(_LOOK), t)
     return t
 
 
@@ -360,14 +360,14 @@ def diagnose_quiz(text: str) -> str:
             lets[m.group(2).upper()] += 1
     out = [f"🔎 <b>Tahlil</b> (matn {len(text)} belgi):"]
     out.append(
-        "• Savol raqamlari (<code>1.</code> yoki <code>1)</code>): "
+        "• Savol raqamlari (raqamdan keyin nuqta: <code>1.</code>): "
         + (f"{len(nums)} ta, birinchilari: {', '.join(map(str, nums[:10]))}" if nums else "topilmadi ❌")
     )
     out.append(
         "• Variant belgilari (KATTA harf: <code>A)</code> yoki <code>A.</code>): "
         + (", ".join(f"{k}×{v}" for k, v in sorted(lets.items())) if lets else "topilmadi ❌")
     )
-    if not lets and re.search(r"(?<![A-Za-z0-9'ʻʼ’`])[a-j]\s*[.),]", t):
+    if not lets and re.search(r"(?<![A-Za-z0-9'ʻʼ’`])[a-j]\s*[.)]", t):
         out.append("• Kichik harfli variantlar (a), b)...) topildi, lekin bot faqat <b>KATTA</b> harfni (A), B)...) taniydi ❗")
     odd = sorted({f"U+{ord(c):04X}" for c in text if unicodedata.category(c) in ("Cf", "Zs") and c != " "})
     if odd:
@@ -2118,26 +2118,6 @@ async def create_file_step(m: Message, state: FSMContext, bot: Bot):
         )
     if doc.file_size and doc.file_size > 19 * 1024 * 1024:
         return await m.answer("❌ Fayl 19 MB dan katta bo'lmasligi kerak.")
-    if kind == "docx":  # Word ichidan savol-variantlarni ajratib ko'ramiz
-        qs = None
-        try:
-            buf = io.BytesIO()
-            await bot.download(doc.file_id, destination=buf)
-            text = docx_to_text(buf.getvalue())
-            qs = (parse_quiz(text) or parse_quiz(text, lenient=True)) if text else None
-        except Exception:
-            text = None
-        if qs:
-            await state.update_data(
-                file_id=doc.file_id, kind="quiz", body=text, questions=json.dumps(qs, ensure_ascii=False)
-            )
-            await m.answer("📄 Word fayldan savollar o'qildi.\n" + quiz_note(qs) + "\nHar biri alohida sahifada ko'rsatiladi.")
-            return await show_extras(m, state)
-        extra = ("\n\n" + diagnose_quiz(text)) if text else ""
-        await m.answer(
-            "ℹ️ Word fayldan savollarni ajratib bo'lmadi (raqam va harflar avtomatik ro'yxat bo'lishi mumkin). "
-            "Fayl o'z holicha ko'rsatiladi." + extra
-        )
     await state.update_data(file_id=doc.file_id, kind=kind)
     await state.set_state(Create.key)
     await m.answer(KEY_PROMPT)
