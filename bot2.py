@@ -108,6 +108,7 @@ for _tbl, _col in (
     ("tests", "opens_at REAL"),
     ("tests", "closes_at REAL"),
     ("attempts", "finished_at REAL"),
+    ("tests", "review_until REAL"),
     ("tests", "camera INTEGER DEFAULT 0"),
     ("tests", "camera_secs INTEGER DEFAULT 7"),
     ("attempts", "face_n INTEGER DEFAULT 0"),
@@ -421,7 +422,7 @@ def diagnose_quiz(text: str) -> str:
 
 
 def qdata_raw(test):
-    if test["kind"] != "quiz" or not test["questions"]:
+    if not test["questions"]:  # quiz: hamma savollar; fayl/matn: faqat yozma savollar
         return None
     return json.loads(test["questions"])
 
@@ -442,6 +443,20 @@ def qdata_for(test):
 
 def norm_ans(sv: str) -> str:
     return " ".join(str(sv or "").split())
+
+
+def written_ok(given: str, key: str) -> bool:
+    """Yozma javob to'g'rimi. Kalitda vergul bilan bir nechta to'g'ri javob bo'lishi mumkin:
+    yechuvchi bittasini yoki bir nechtasini vergul bilan yozsa ham to'g'ri."""
+    g = norm_ans(given).upper()
+    k = norm_ans(key).upper()
+    if not g or not k:
+        return False
+    if g == k:
+        return True
+    alts = {norm_ans(x) for x in k.split(",") if x.strip()}
+    parts = [norm_ans(x) for x in g.split(",") if x.strip()]
+    return bool(parts) and all(x in alts for x in parts)
 
 
 def docx_to_text(data: bytes):
@@ -510,13 +525,17 @@ def finalize(code: str, uid: int, kicked: bool = False):
     given = {int(k): v for k, v in json.loads(att["answers"] or "{}").items()}
     wans = {x["q"]: norm_ans(x.get("a")) for x in (qdata_raw(test) or []) if x.get("w")}
     key = {n: (wans.get(n, "") if n in wans else l) for n, l in key.items()}
-    correct = sum(1 for n, l in key.items() if given.get(n) == l and l)
+    def is_ok(n, l):
+        g = given.get(n)
+        return bool(g) and (written_ok(g, l) if n in wans else g == l)
+
+    correct = sum(1 for n, l in key.items() if is_ok(n, l))
     total = len(key)
     score = max(0, correct - pen * PENALTY)
     wrong = [
         {"q": n, "given": given.get(n, ""), "right": l}
         for n, l in sorted(key.items())
-        if given.get(n) != l
+        if not is_ok(n, l)
     ]
     res = {
         "title": test["title"],
@@ -528,7 +547,7 @@ def finalize(code: str, uid: int, kicked: bool = False):
         "kicked": kicked,
         "spent": int(min(max(time.time() - att["started"], 0), test["minutes"] * 60)),
         "items": [
-            {"q": n, "given": given.get(n, ""), "right": l}
+            {"q": n, "given": given.get(n, ""), "right": l, "ok": is_ok(n, l)}
             for n, l in sorted(key.items())
         ],
     }
@@ -541,9 +560,15 @@ def finalize(code: str, uid: int, kicked: bool = False):
     return res, True
 
 
-def pub(res: dict) -> dict:
-    """Yechuvchiga ko'rsatiladigan natija. Test egasi chiqargan odamga javoblar ko'rsatilmaydi."""
-    if not res.get("kicked"):
+def review_open(test) -> bool:
+    """Xatolar tahlili ochiqmi? review_until bo'sh — cheklov yo'q; aks holda shu vaqtgacha ochiq."""
+    ru = test["review_until"] if test is not None else None
+    return ru is None or time.time() < ru
+
+
+def pub(res: dict, test=None) -> dict:
+    """Yechuvchiga ko'rsatiladigan natija. Chiqarilgan yoki tahlil yopiq bo'lsa javoblar ko'rsatilmaydi."""
+    if not res.get("kicked") and (test is None or review_open(test)):
         return res
     out = {k: v for k, v in res.items() if k not in ("wrong", "items")}
     out.update(wrong=[], items=[], hide_answers=True)
@@ -625,6 +650,8 @@ def result_text(r: dict, rank=None, test=None, uid=None) -> str:
         t += f"📈 Hozirgi reyting: <b>{rank[0]}-o'rin</b> ({rank[1]} kishidan)\n"
     if r.get("kicked"):
         return t + "🚫 Test egasi tomonidan tugatildi\n🔒 Javoblar ko'rsatilmaydi"
+    if test is not None and not review_open(test):
+        return t + "\n🔒 Xatolar tahlili hozir yopiq. Test egasi ochganda xabar olasiz."
     w = r["wrong"]
     if w:
         vo = view_order(test, uid) if test is not None else None
@@ -680,7 +707,7 @@ async def conclude(bot: Bot, code: str, uid: int, prefix: str = "", kicked: bool
         try:
             await bot.send_message(
                 uid, prefix + result_text(res, rank_of(code, uid), get_test(code), uid),
-                reply_markup=None if kicked else review_kb(code),
+                reply_markup=None if (kicked or not review_open(get_test(code))) else review_kb(code),
             )
         except Exception:
             pass
@@ -772,7 +799,7 @@ async def api_start(request):
     att = get_attempt(code, uid)
     if att and att["finished"]:
         res, _ = finalize(code, uid)
-        return web.json_response({"finished": True, "result": pub(res), "kind": test["kind"], "qdata": None if res.get("kicked") else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
+        return web.json_response({"finished": True, "result": pub(res, test), "kind": test["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
 
     if camera_applies(test, uid) and not d.get("cam"):
         raise web.HTTPConflict(text="Kamera tekshiruvi o'tmagan. Ilovani yopib, qayta oching.")
@@ -800,7 +827,7 @@ async def api_start(request):
     left = time_left(test, att)
     if left <= 0:
         res = await conclude(bot, code, uid, "⌛ Vaqt tugadi.\n\n")
-        return web.json_response({"finished": True, "result": pub(res), "kind": test["kind"], "qdata": None if res.get("kicked") else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
+        return web.json_response({"finished": True, "result": pub(res, test), "kind": test["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
     if new:
         asyncio.create_task(timer_task(bot, code, uid, left))
 
@@ -943,7 +970,7 @@ async def api_back(request):
         raise web.HTTPNotFound(text="Topilmadi")
     if att["finished"]:
         res, _ = finalize(code, uid)
-        return web.json_response({"finished": True, "result": pub(res)})
+        return web.json_response({"finished": True, "result": pub(res, test)})
 
     pen, penalized = att["penalties"], False
     if att["left_at"]:
@@ -960,7 +987,7 @@ async def api_back(request):
     left = time_left(test, att)
     if left <= 0:
         res = await conclude(request.app["bot"], code, uid, "⌛ Vaqt tugadi.\n\n")
-        return web.json_response({"finished": True, "result": pub(res)})
+        return web.json_response({"finished": True, "result": pub(res, test)})
     return web.json_response(
         {"finished": False, "penalties": pen * PENALTY, "penalized": penalized, "left": left}
     )
@@ -970,10 +997,11 @@ async def api_submit(request):
     d = await read_body(request)
     uid, _ = auth(d)
     code = str(d.get("code", "")).upper()
-    if not get_test(code) or not get_attempt(code, uid):
+    test = get_test(code)
+    if not test or not get_attempt(code, uid):
         raise web.HTTPNotFound(text="Topilmadi")
     res = await conclude(request.app["bot"], code, uid)
-    return web.json_response({"result": pub(res)})
+    return web.json_response({"result": pub(res, test)})
 
 
 async def api_sync(request):
@@ -986,11 +1014,11 @@ async def api_sync(request):
         raise web.HTTPNotFound(text="Topilmadi")
     if att["finished"]:
         res, _ = finalize(code, uid)
-        return web.json_response({"finished": True, "result": pub(res)})
+        return web.json_response({"finished": True, "result": pub(res, test)})
     left = time_left(test, att)
     if left <= 0:
         res = await conclude(request.app["bot"], code, uid, "⌛ Vaqt tugadi.\n\n")
-        return web.json_response({"finished": True, "result": pub(res)})
+        return web.json_response({"finished": True, "result": pub(res, test)})
     return web.json_response({"finished": False, "left": left})
 
 
@@ -1397,9 +1425,18 @@ function updateCount() {
 
 function buildSheet() {
   const box = $("v-ans");
+  const WQ = {}; (S.qdata || []).forEach(x => { if (x.w) WQ[x.q] = 1; });
   S.questions.forEach(q => {
     const row = document.createElement("div"); row.className = "q";
     const n = document.createElement("b"); n.textContent = q + "."; row.appendChild(n);
+    if (WQ[q]) {
+      row.classList.add("wrow");
+      const w = makeWritten(q);
+      const wrap = document.createElement("div"); wrap.style.cssText = "flex:1;min-width:0";
+      wrap.appendChild(w[0]); wrap.appendChild(w[1]); row.appendChild(wrap);
+      box.appendChild(row);
+      return;
+    }
     S.options.forEach(l => {
       const b = document.createElement("button"); b.className = "o"; b.textContent = l;
       b.dataset.q = q; b.dataset.l = l;
@@ -1688,13 +1725,13 @@ function normW(v) { return String(v || "").split(/\s+/).filter(Boolean).join(" "
 let wT = 0, wPending = null;
 function saveW(q, v) {
   if (v) answers[q] = v; else delete answers[q];
-  renderGrid();
-  const st = $("w-st");
+  if (isQuiz()) renderGrid(); else updateCount();
+  const st = document.querySelector('.wst[data-wst="' + q + '"]');
   return api("/api/answer", {q: q, a: v}).then(() => {
-    if (st && SEQ[cur] === q) { st.textContent = v ? "✅ Saqlandi" : ""; st.className = "wst ok"; }
+    if (st) { st.textContent = v ? "✅ Saqlandi" : ""; st.className = "wst ok"; }
   }).catch(e => {
     if (String(e.message).indexOf("expired") >= 0) submit(true);
-    else if (st && SEQ[cur] === q) { st.textContent = "⚠️ " + e.message; st.className = "wst bad"; }
+    else if (st) { st.textContent = "⚠️ " + e.message; st.className = "wst bad"; }
   });
 }
 function flushW() {
@@ -1704,14 +1741,19 @@ function flushW() {
   return saveW(p.q, p.v);
 }
 function renderWritten(box, q) {
+  const w = makeWritten(q);
+  box.appendChild(w[0]); box.appendChild(w[1]);
+}
+function makeWritten(q) {
   const inp = document.createElement("textarea");
   inp.className = "winp"; inp.rows = 2; inp.value = answers[q] || "";
   inp.placeholder = "Javobni KATTA harflarda yozing";
   inp.setAttribute("autocapitalize", "characters"); inp.setAttribute("autocomplete", "off");
   inp.setAttribute("autocorrect", "off"); inp.spellcheck = false;
-  const st = document.createElement("div"); st.className = "wst"; st.id = "w-st";
+  const st = document.createElement("div"); st.className = "wst"; st.dataset.wst = q;
   st.textContent = answers[q] ? "✅ Saqlangan javob" : "Faqat KATTA harf va sonlar bilan yozing";
   inp.oninput = () => {
+    if (wPending && wPending.q !== q) flushW();
     clearTimeout(wT);
     const v = normW(inp.value);
     if (v && v !== v.toUpperCase()) {
@@ -1722,7 +1764,7 @@ function renderWritten(box, q) {
     wPending = {q: q, v: v};
     wT = setTimeout(flushW, 500);
   };
-  box.appendChild(inp); box.appendChild(st);
+  return [inp, st];
 }
 function choose(l) {
   const q = SEQ[cur];
@@ -1750,7 +1792,7 @@ function renderReviewQuiz(onlyWrong) {
   SEQ.forEach((q, i) => {
     const x = byQ[q];
     if (!x) return;
-    const ok = item0(q).w ? normW(x.given) === normW(x.right) && !!x.given : x.given === x.right;
+    const ok = x.ok !== undefined ? x.ok : (item0(q).w ? normW(x.given) === normW(x.right) && !!x.given : x.given === x.right);
     if (onlyWrong && ok) return;
     const item = qItem(q);
     shown++;
@@ -1789,7 +1831,7 @@ function openReview() {
   const box = $("rv-ans"); box.innerHTML = "";
   const items = RES.items || RES.wrong;
   items.forEach(x => {
-    const ok = x.given === x.right;
+    const ok = x.ok !== undefined ? x.ok : x.given === x.right;
     const row = document.createElement("div"); row.className = "q" + (ok ? "" : " bad");
     const n = document.createElement("b"); n.textContent = x.q + ".";
     const t = document.createElement("div"); t.style.flex = "1";
@@ -2046,8 +2088,30 @@ def extras_text(qs) -> str:
     return t + "\n\nKerak bo'lsa qo'shing, bo'lmasa «✅ Shunday qabul qilish» ni bosing."
 
 
+def file_extras_kb():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✍️ Yozma savol qo'shish", callback_data="x:wr")],
+            [InlineKeyboardButton(text="✅ Shunday qabul qilish", callback_data="x:ok")],
+        ]
+    )
+
+
+async def show_file_extras(msg: Message, state: FSMContext, note: str = ""):
+    data = await state.get_data()
+    fw = data.get("fw") or {}
+    await state.set_state(Create.extras)
+    t = "🧩 <b>Qo'shimchalar</b>"
+    if fw:
+        t += "\n✍️ Yozma savollar: " + ", ".join(sorted(fw, key=int))
+    t += "\n\nFaylda yozma javob talab qilinadigan savol bo'lsa, uni qo'shing. Bo'lmasa «✅ Shunday qabul qilish» ni bosing."
+    await msg.answer((note + "\n\n" if note else "") + t, reply_markup=file_extras_kb())
+
+
 async def show_extras(msg: Message, state: FSMContext, note: str = ""):
     data = await state.get_data()
+    if data.get("kind") != "quiz":
+        return await show_file_extras(msg, state, note)
     qs = json.loads(data["questions"])
     empty = next((q for q in qs if q.get("w") and not q.get("a")), None)
     if empty:  # variantsiz savol — yozma savol deb olinadi, javobi so'raladi
@@ -2056,7 +2120,8 @@ async def show_extras(msg: Message, state: FSMContext, note: str = ""):
         return await msg.answer(
             (note + "\n\n" if note else "")
             + f"✍️ <b>{empty['q']}-savol</b> variantsiz, shuning uchun <b>yozma savol</b> qilindi:\n<i>{html.escape(empty['t'][:200])}</i>\n\n"
-            "Endi <b>to'g'ri javobni</b> yuboring. Harf va sonlar hammasi <b>KATTA</b> harfda bo'lsin (masalan: <code>ABC 12</code>)."
+            "Endi <b>to'g'ri javobni</b> yuboring. Harf va sonlar hammasi <b>KATTA</b> harfda bo'lsin (masalan: <code>ABC 12</code>). "
+            "Ikki xil javob to'g'ri bo'lsa, vergul bilan ajrating: <code>ABC, XYZ</code>."
         )
     await state.set_state(Create.extras)
     await msg.answer((note + "\n\n" if note else "") + extras_text(qs), reply_markup=extras_kb())
@@ -2064,6 +2129,16 @@ async def show_extras(msg: Message, state: FSMContext, note: str = ""):
 
 async def go_key(msg: Message, state: FSMContext):
     data = await state.get_data()
+    if data.get("kind") != "quiz":
+        fw = data.get("fw") or {}
+        await state.set_state(Create.key)
+        note = ""
+        if fw:
+            note = (
+                f"\n\n✍️ Yozma savollar ({', '.join(sorted(fw, key=int))}) uchun kalit kerak emas. "
+                "Faqat qolgan savollar javobini yuboring: ketma-ket (abcd...) yoki raqam bilan (1a 2b ...)."
+            )
+        return await msg.answer(KEY_PROMPT + note)
     qs = json.loads(data["questions"]) if data.get("questions") else []
     mcq = [q["q"] for q in qs if not q.get("w")]
     wnums = [q["q"] for q in qs if q.get("w")]
@@ -2149,9 +2224,8 @@ async def create_file_step(m: Message, state: FSMContext, bot: Bot):
         )
     if doc.file_size and doc.file_size > 19 * 1024 * 1024:
         return await m.answer("❌ Fayl 19 MB dan katta bo'lmasligi kerak.")
-    await state.update_data(file_id=doc.file_id, kind=kind)
-    await state.set_state(Create.key)
-    await m.answer(KEY_PROMPT)
+    await state.update_data(file_id=doc.file_id, kind=kind, fw={}, questions=None)
+    await show_file_extras(m, state, "📎 Fayl qabul qilindi.")
 
 
 @router.message(Create.file, F.text)
@@ -2193,9 +2267,9 @@ async def text_done(c: CallbackQuery, state: FSMContext):
         await c.message.answer(
             "ℹ️ Savol va variantlar aniqlanmadi, matn oddiy ko'rinishda ko'rsatiladi.\n\n" + diagnose_quiz(body)
         )
-    await state.set_state(Create.key)
-    await c.message.answer(KEY_PROMPT)
+    await state.update_data(fw={})
     await c.answer()
+    await show_file_extras(c.message, state)
 
 
 @router.message(Create.file)
@@ -2215,6 +2289,14 @@ async def extras_cb(c: CallbackQuery, state: FSMContext):
     if act == "img":
         await state.set_state(Create.img_q)
         return await c.message.answer("🖼 Qaysi savolga rasm qo'shamiz? Savol raqamini yuboring (masalan: 5).", reply_markup=back_kb())
+    if act == "wr" and (await state.get_data()).get("kind") != "quiz":
+        await state.set_state(Create.wr_q)
+        return await c.message.answer(
+            "✍️ <b>Yozma savol</b>\nSavol raqamini va to'g'ri javobni yuboring (KATTA harflarda):\n"
+            "<code>15 ABC 12</code>\n\nBir nechta bo'lsa, har birini yangi qatorga yozing:\n"
+            "<code>15 ABC\n16 XYZ</code>\n\nIkki xil javob to'g'ri bo'lsa, vergul bilan: <code>15 ABC, XYZ</code>",
+            reply_markup=back_kb(),
+        )
     if act == "wr":
         await state.set_state(Create.wr_q)
         return await c.message.answer(
@@ -2268,6 +2350,24 @@ async def img_photo_wrong(m: Message):
 @router.message(Create.wr_q, F.text)
 async def wr_q_step(m: Message, state: FSMContext):
     data = await state.get_data()
+    if data.get("kind") != "quiz":  # fayl/matn testi: "15 ABC 12" qatorlari
+        fw = dict(data.get("fw") or {})
+        new = {}
+        for line in m.text.splitlines():
+            if not line.strip():
+                continue
+            mt = re.match(r"^\s*(\d{1,3})\s*[.):\-]?\s+(.+)$", line)
+            if not mt:
+                return await m.answer(f"❌ «{html.escape(line[:40])}» tushunarsiz. Ko'rinish: <code>15 ABC 12</code>", reply_markup=back_kb())
+            a = norm_ans(mt.group(2))[:200]
+            if a != a.upper():
+                return await m.answer(f"❌ {mt.group(1)}-savol javobi faqat KATTA harflarda bo'lsin.", reply_markup=back_kb())
+            new[str(int(mt.group(1)))] = a
+        if not new:
+            return await m.answer("❌ Savol raqami va javobni yuboring: <code>15 ABC 12</code>", reply_markup=back_kb())
+        fw.update(new)
+        await state.update_data(fw=fw)
+        return await show_file_extras(m, state, "✅ Yozma savollar: " + ", ".join(sorted(new, key=int)))
     qs = json.loads(data["questions"])
     mt = re.match(r"^\s*(\d{1,3})\s*[.)]\s*(.+)$", m.text, re.S)
     if mt:
@@ -2281,6 +2381,7 @@ async def wr_q_step(m: Message, state: FSMContext):
     await m.answer(
         f"✍️ {n}-savol qabul qilindi.\nEndi <b>to'g'ri javobni</b> yuboring. "
         "Harf va sonlar hammasi <b>KATTA</b> harfda bo'lsin (masalan: <code>ABC 12</code>). "
+        "Ikki xil javob to'g'ri bo'lsa, vergul bilan ajrating: <code>ABC, XYZ</code> — yechuvchi bittasini yoki ikkalasini yozsa ham to'g'ri. "
         "Yechuvchi ham faqat KATTA harfda yozsa qabul qilinadi.",
         reply_markup=back_kb(),
     )
@@ -2312,7 +2413,25 @@ async def create_key(m: Message, state: FSMContext):
     if not key:
         return await m.answer("❌ Javoblar topilmadi. Qayta yuboring (masalan: abcdabcd).")
     data = await state.get_data()
-    if data.get("questions"):
+    if data.get("kind") != "quiz":
+        fw = data.get("fw") or {}
+        if fw:
+            k = len(key)
+            if sorted(key.keys()) == list(range(1, k + 1)):  # ketma-ket kalit: yozma savollar o'tkaziladi
+                free = [i for i in range(1, k + len(fw) + 1) if str(i) not in fw]
+                key = {free[i]: key[i + 1] for i in range(k)}
+            clash = [n for n in key if str(n) in fw]
+            if clash:
+                return await m.answer(f"⚠️ {', '.join(map(str, clash))}-savol yozma savol, kalitda bo'lmasin. Qayta yuboring.")
+            key = dict(key)
+            key.update({int(n): "#" for n in fw})
+            await state.update_data(
+                questions=json.dumps(
+                    [{"q": int(n), "t": "", "o": {}, "w": 1, "a": a} for n, a in sorted(fw.items(), key=lambda x: int(x[0]))],
+                    ensure_ascii=False,
+                )
+            )
+    elif data.get("questions"):
         qs = json.loads(data["questions"])
         mcq = sorted(q["q"] for q in qs if not q.get("w"))
         wnums = [q["q"] for q in qs if q.get("w")]
@@ -2385,7 +2504,7 @@ async def show_test(m: Message, code: str):
         res, _ = finalize(code, uid)
         return await m.answer(
             "Siz bu testni allaqachon yechib bo'lgansiz.\n\n" + result_text(res, None, test, uid),
-            reply_markup=None if res.get("kicked") else review_kb(code),
+            reply_markup=None if (res.get("kicked") or not review_open(test)) else review_kb(code),
         )
     if not att:
         block = start_block(test, uid)
@@ -2615,6 +2734,7 @@ HELP_TEXT = (
     "🔓 /ochish KOD — qayta ochish\n"
     "🗓 /jadval KOD 20.11 20:00 21:00 — ochiq turish vaqti (o'chirish: /jadval KOD off)\n"
     "🔀 /aralash KOD 0|1|2 — 0: o'chiq, 1: savollar, 2: savollar va variantlar\n"
+    "📤 /uzatish KOD [daqiqa] — hamma tugatganlarga xatolar tahlilini ochish (standart 60 daqiqa); /uzatish KOD yopish — yopish\n"
     "🔁 /qayta KOD — kimgadir qayta yechishga ruxsat\n"
     "📄 /nusxa KOD — testdan yangi kodli nusxa\n"
     "📷 /kamera KOD on|off|sinov [soniya] — yechuvchi kadrda ko'rinishini tekshirish"
@@ -2721,7 +2841,7 @@ async def hard_cmd(m: Message, command: CommandObject):
     lines = []
     for q, c in cnt.most_common(10):
         line = f"<b>{q}-savol</b> — {round(c / n * 100)}% xato ({c}/{n})"
-        if q in qd:
+        if q in qd and qd[q]["t"]:
             line += f"\n   <i>{html.escape(qd[q]['t'][:60])}</i>"
         lines.append(line)
     await m.answer(
@@ -2855,6 +2975,45 @@ async def camera_cmd(m: Message, command: CommandObject):
 
 
 SHUFFLE_INFO = {"0": "o'chiq", "1": "savollar tartibi aralashadi", "2": "savollar va variantlar aralashadi"}
+
+
+@router.message(Command("uzatish"))
+async def share_cmd(m: Message, command: CommandObject, bot: Bot):
+    r = await own_test(m, command, "/uzatish KOD [daqiqa|yopish]")
+    if not r:
+        return
+    code, test, rest = r
+    arg = rest[0].lower() if rest else ""
+    if arg in ("yopish", "off", "0"):
+        db.execute("UPDATE tests SET review_until=0 WHERE code=?", (code,))
+        db.commit()
+        return await m.answer("🔒 Xatolar tahlili yopildi. Ochish: <code>/uzatish " + code + "</code>")
+    mins = 60
+    if arg:
+        if not arg.isdigit() or not (1 <= int(arg) <= 1440):
+            return await m.answer("Daqiqa 1 dan 1440 gacha bo'lsin. Masalan: <code>/uzatish " + code + " 60</code>")
+        mins = int(arg)
+    db.execute("UPDATE tests SET review_until=? WHERE code=?", (time.time() + mins * 60, code))
+    db.commit()
+    rows = db.execute("SELECT user_id, result FROM attempts WHERE code=? AND finished=1", (code,)).fetchall()
+    sent = 0
+    for a in rows:
+        if a["result"] and json.loads(a["result"]).get("kicked"):
+            continue
+        try:
+            await bot.send_message(
+                a["user_id"],
+                f"🔓 <b>{html.escape(test['title'])}</b>\nXatolar tahlili ochildi. {mins} daqiqa davomida ko'rishingiz mumkin, keyin yopiladi.",
+                reply_markup=review_kb(code),
+            )
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    await m.answer(
+        f"📤 Xatolar tahlili {mins} daqiqaga ochildi.\n{sent} ta tugatgan ishtirokchiga xabar yuborildi."
+        f"\nYopish: <code>/uzatish {code} yopish</code>"
+    )
 
 
 @router.message(Command("aralash"))
