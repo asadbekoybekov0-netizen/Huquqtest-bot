@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS attempts(
     penalties INTEGER DEFAULT 0, score INTEGER DEFAULT 0,
     answers TEXT DEFAULT '{}', left_at REAL, result TEXT, last_seen REAL, finished_at REAL, face_n INTEGER DEFAULT 0,
     PRIMARY KEY(code, user_id));
+CREATE TABLE IF NOT EXISTS cam_exempt(
+    code TEXT, user_id INTEGER, status INTEGER DEFAULT 0, name TEXT, PRIMARY KEY(code, user_id));
 CREATE TABLE IF NOT EXISTS attempts_old(
     code TEXT, user_id INTEGER, name TEXT, started REAL, finished INTEGER, correct INTEGER,
     total INTEGER, penalties INTEGER, score INTEGER, answers TEXT, left_at REAL, result TEXT,
@@ -143,10 +145,18 @@ def fmt_dt(ts: float) -> str:
     return time.strftime("%d.%m %H:%M", time.gmtime(ts + TZ_OFFSET * 3600))
 
 
+def cam_exempt_status(code, uid):
+    """None: so'ralmagan, 0: kutilmoqda, 1: ruxsat berilgan, 2: rad etilgan."""
+    r = db.execute("SELECT status FROM cam_exempt WHERE code=? AND user_id=?", (code, uid)).fetchone()
+    return r["status"] if r else None
+
+
 def camera_applies(test, uid) -> bool:
-    """Kamera tekshiruvi shu yechuvchiga tegishlimi? 0: o'chiq, 1: hamma, 2: faqat test egasi (sinov)."""
+    """Kamera tekshiruvi shu yechuvchiga tegishlimi? 0: o'chiq, 1: hamma, 2: faqat test egasi (sinov).
+    Test egasi kamerasiz ruxsat bergan yechuvchiga tegishli emas."""
     mode = test["camera"] or 0
-    return mode == 1 or (mode == 2 and uid == test["owner_id"])
+    base = mode == 1 or (mode == 2 and uid == test["owner_id"])
+    return base and cam_exempt_status(test["code"], uid) != 1
 
 
 def has_old(code, uid) -> bool:
@@ -1038,10 +1048,50 @@ async def api_info(request):
             "camera": camera_applies(test, uid),
             "camera_secs": test["camera_secs"] or 7,
             "pilot": (test["camera"] or 0) == 2,
+            "cam_req": cam_exempt_status(code, uid),
             "finished": bool(att and att["finished"]),
             "block": None if att else start_block(test, uid),
         }
     )
+
+
+async def api_camreq(request):
+    """Kamerasi ishlamaydigan yechuvchi test egasidan kamerasiz yechishga ruxsat so'raydi."""
+    d = await read_body(request)
+    uid, name = auth(d)
+    code = str(d.get("code", "")).upper()
+    test = get_test(code)
+    if not test:
+        raise web.HTTPNotFound(text="Test topilmadi")
+    mode = test["camera"] or 0
+    if not (mode == 1 or (mode == 2 and uid == test["owner_id"])):
+        return web.json_response({"status": 1})  # kamera shu odamga kerak emas
+    st = cam_exempt_status(code, uid)
+    if st is not None:
+        return web.json_response({"status": st})
+    db.execute("INSERT INTO cam_exempt(code,user_id,status,name) VALUES(?,?,0,?)", (code, uid, name))
+    db.commit()
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Ruxsat berish", callback_data=f"cx:1:{code}:{uid}"),
+                InlineKeyboardButton(text="❌ Rad etish", callback_data=f"cx:0:{code}:{uid}"),
+            ]
+        ]
+    )
+    try:
+        await request.app["bot"].send_message(
+            test["owner_id"],
+            f"📷 <b>{html.escape(test['title'])}</b> ({code})\n"
+            f"<b>{html.escape(name or str(uid))}</b> kamerasi ishlamayotganini aytyapti va kamerasiz yechishga ruxsat so'rayapti.\n\n"
+            "Ruxsat bersangiz, faqat shu odam kamerasiz yechadi, boshqalar kamerada qoladi.",
+            reply_markup=kb,
+        )
+    except Exception:
+        db.execute("DELETE FROM cam_exempt WHERE code=? AND user_id=?", (code, uid))
+        db.commit()
+        raise web.HTTPConflict(text="Test egasiga xabar yuborib bo'lmadi. Keyinroq urinib ko'ring.")
+    return web.json_response({"status": 0})
 
 
 FACE_LAST = {}
@@ -1095,6 +1145,7 @@ def make_web(bot: Bot) -> web.Application:
             web.post("/api/submit", api_submit),
             web.post("/api/sync", api_sync),
             web.post("/api/info", api_info),
+            web.post("/api/camreq", api_camreq),
             web.post("/api/face", api_face),
         ]
     )
@@ -1316,6 +1367,7 @@ footer{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1p
   <div class="camwrap hidden" id="c-vwrap"><video id="c-video" playsinline muted autoplay></video></div>
   <div class="qwarn" id="c-status" style="text-align:center;margin:12px 0"></div>
   <button class="big grad" id="c-btn">📷 Kamerani yoqish</button>
+  <button class="big" id="c-nocam" style="margin-top:10px;background:transparent;border:2px solid var(--qline);color:var(--qtx)">🚫 Kameram ishlamaydi</button>
 </div>
 
 <div id="s-rev" class="hidden">
@@ -1922,6 +1974,38 @@ function camError(e) {
 function setCamStatus(t) { $("c-status").textContent = t; }
 function camSetup(info) {
   return new Promise(resolve => {
+    let polling = 0;
+    const nb = $("c-nocam");
+    nb.classList.toggle("hidden", info.cam_req === 2);
+    nb.disabled = false;
+    const exempt = () => {
+      clearInterval(polling);
+      try { if (CAM.stream) CAM.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+      CAM.stream = null; CAM.detector = null;
+      resolve("exempt");
+    };
+    const deny = () => {
+      clearInterval(polling);
+      setCamStatus("❌ Test egasi kamerasiz yechishga ruxsat bermadi. Kamerani tuzatib, qayta urining.");
+      nb.classList.add("hidden");
+    };
+    nb.onclick = async () => {
+      nb.disabled = true;
+      setCamStatus("⏳ Test egasidan ruxsat so'ralmoqda...");
+      try {
+        const r = await api("/api/camreq");
+        if (r.status === 1) return exempt();
+        if (r.status === 2) return deny();
+      } catch (e) { setCamStatus("❌ " + e.message); nb.disabled = false; return; }
+      setCamStatus("⏳ Test egasidan ruxsat so'raldi. Javobni kuting (bu oynani yopmang). Kamerangiz tuzalsa, uni yoqishingiz ham mumkin.");
+      clearInterval(polling);
+      polling = setInterval(async () => {
+        try {
+          const i = await api("/api/info");
+          if (!i.camera) exempt(); else if (i.cam_req === 2) deny();
+        } catch (e) {}
+      }, 3000);
+    };
     CAM.secs = info.camera_secs || 7;
     $("c-title").textContent = info.title;
     $("c-text").textContent = "Bu testda yechuvchi kadrda ko'rinib turishi kerak. Kamera tasviri telefoningizdan chiqmaydi, yozib olinmaydi va test egasiga ko'rsatilmaydi: yuzni telefonning o'zi tekshiradi. " +
@@ -1951,7 +2035,7 @@ function camSetup(info) {
         try { n = await CAM.detector.count($("c-video")); } catch (e) {}
         CAM.busy = false;
         ok = n > 0 ? ok + 1 : 0; tries++;
-        if (ok >= 3) { clearInterval(tid); setCamStatus("✅ Yuz aniqlandi"); resolve(); }
+        if (ok >= 3) { clearInterval(tid); clearInterval(polling); setCamStatus("✅ Yuz aniqlandi"); resolve(); }
         else if (tries === 40) setCamStatus("Yuz aniqlanmayapti. Yorug'roq joyda, telefonni yuz oldida tuting.");
       }, 500);
     };
@@ -2001,7 +2085,7 @@ function stopCam() {
   let info = {camera: false};
   try { info = await api("/api/info"); } catch (e) { fatal(e.message); return; }
   if (info.block) { fatal(info.block); return; }
-  if (info.camera && !info.finished) await camSetup(info);
+  if (info.camera && !info.finished) { if ((await camSetup(info)) === "exempt") info.camera = false; }
   try { S = await api("/api/start", {cam: !!info.camera}); } catch (e) { stopCam(); fatal(e.message); return; }
   if (S.finished) { stopCam(); showResult(S.result); return; }
   answers = S.answers || {};
@@ -2663,6 +2747,36 @@ async def kick_cb(c: CallbackQuery):
         reply_markup=kb,
     )
     await c.answer()
+
+
+@router.callback_query(F.data.startswith("cx:"))
+async def camreq_cb(c: CallbackQuery, bot: Bot):
+    _, val, code, uid = c.data.split(":")
+    uid = int(uid)
+    test = owner_test(code, c.from_user.id)
+    if not test:
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    row = db.execute("SELECT name FROM cam_exempt WHERE code=? AND user_id=?", (code, uid)).fetchone()
+    if not row:
+        return await c.answer("So'rov topilmadi", show_alert=True)
+    allow = val == "1"
+    db.execute("UPDATE cam_exempt SET status=? WHERE code=? AND user_id=?", (1 if allow else 2, code, uid))
+    db.commit()
+    who = html.escape(row["name"] or str(uid))
+    await c.message.edit_text(
+        f"📷 <b>{html.escape(test['title'])}</b> ({code})\n"
+        + (f"✅ {who} kamerasiz yechishga ruxsat berildi." if allow else f"❌ {who} ga ruxsat berilmadi.")
+    )
+    await c.answer()
+    try:
+        await bot.send_message(
+            uid,
+            f"✅ Test egasi kamerasiz yechishga ruxsat berdi ({html.escape(test['title'])})."
+            if allow else
+            f"❌ Test egasi kamerasiz yechishga ruxsat bermadi ({html.escape(test['title'])}). Kamerani tuzatib qayta urinib ko'ring.",
+        )
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("kickok:"))
