@@ -114,6 +114,12 @@ for _tbl, _col in (
     ("tests", "camera INTEGER DEFAULT 0"),
     ("tests", "camera_secs INTEGER DEFAULT 7"),
     ("attempts", "face_n INTEGER DEFAULT 0"),
+    ("tests", "langs TEXT DEFAULT 'uz'"),
+    ("tests", "kind2 TEXT"),
+    ("tests", "file_id2 TEXT"),
+    ("tests", "body2 TEXT"),
+    ("tests", "questions2 TEXT"),
+    ("attempts", "lang TEXT"),
 ):  # eski bazalar uchun yangi ustunlar
     try:
         db.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col}")
@@ -139,6 +145,28 @@ def get_attempt(code, uid):
     return db.execute(
         "SELECT * FROM attempts WHERE code=? AND user_id=?", (code, uid)
     ).fetchone()
+
+
+def tview(test, lang):
+    """Ikki tilli testda ruscha variant tanlangan bo'lsa, kontent maydonlari (fayl, matn, savollar) ruschasiga almashtiriladi."""
+    if test is not None and lang == "ru" and (test["langs"] or "uz") == "uzru" and test["kind2"]:
+        t = dict(test)
+        t.update(kind=test["kind2"], file_id=test["file_id2"], body=test["body2"], questions=test["questions2"])
+        return t
+    return test
+
+
+def att_lang(test, att) -> str:
+    if att is not None and att["lang"]:
+        return att["lang"]
+    return "ru" if (test["langs"] or "uz") == "ru" else "uz"
+
+
+def lflag(test, att) -> str:
+    """Ikki tilli testda natijalar yonida til belgisi."""
+    if (test["langs"] or "uz") != "uzru":
+        return ""
+    return "🇷🇺 " if att["lang"] == "ru" else "🇺🇿 "
 
 
 def fmt_dt(ts: float) -> str:
@@ -694,7 +722,7 @@ async def notify_owner(bot: Bot, code: str, uid: int):
         await bot.send_message(
             test["owner_id"],
             f"🔔 <b>{html.escape(test['title'])}</b> ({code})\n"
-            f"{html.escape(att['name'] or '')} tugatdi: {att['correct']}/{att['total']}, "
+            f"{lflag(test, att)}{html.escape(att['name'] or '')} tugatdi: {att['correct']}/{att['total']}, "
             f"jarima: -{att['penalties'] * PENALTY}, ball: <b>{att['score']}</b>",
         )
     except Exception:
@@ -809,7 +837,8 @@ async def api_start(request):
     att = get_attempt(code, uid)
     if att and att["finished"]:
         res, _ = finalize(code, uid)
-        return web.json_response({"finished": True, "result": pub(res, test), "kind": test["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
+        tv = tview(test, att_lang(test, att))
+        return web.json_response({"finished": True, "result": pub(res, test), "kind": tv["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(tv), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
 
     if camera_applies(test, uid) and not d.get("cam"):
         raise web.HTTPConflict(text="Kamera tekshiruvi o'tmagan. Ilovani yopib, qayta oching.")
@@ -819,9 +848,14 @@ async def api_start(request):
         block = start_block(test, uid)
         if block:
             raise web.HTTPConflict(text=block)
+        lang = att_lang(test, None)
+        if (test["langs"] or "uz") == "uzru":
+            lang = str(d.get("lang", ""))
+            if lang not in ("uz", "ru"):
+                raise web.HTTPBadRequest(text="Test tilini tanlang")
         db.execute(
-            "INSERT INTO attempts(code,user_id,name,started) VALUES(?,?,?,?)",
-            (code, uid, name, time.time()),
+            "INSERT INTO attempts(code,user_id,name,started,lang) VALUES(?,?,?,?,?)",
+            (code, uid, name, time.time(), lang),
         )
         db.commit()
     elif att["left_at"]:  # yopib, qayta ochgan
@@ -837,19 +871,22 @@ async def api_start(request):
     left = time_left(test, att)
     if left <= 0:
         res = await conclude(bot, code, uid, "⌛ Vaqt tugadi.\n\n")
-        return web.json_response({"finished": True, "result": pub(res, test), "kind": test["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(test), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
+        tv = tview(test, att_lang(test, att))
+        return web.json_response({"finished": True, "result": pub(res, test), "kind": tv["kind"], "qdata": None if (res.get("kicked") or not review_open(test)) else qdata_for(tv), "shuffle": test["shuffle"] or 0, "seed": f"{code}:{uid}"})
     if new:
         asyncio.create_task(timer_task(bot, code, uid, left))
 
     key = decode_key(test["answer_key"])
     last = max(max(key.values()), "d")
     options = [chr(c) for c in range(ord("a"), ord(last) + 1)]
+    tv = tview(test, att_lang(test, att))
     return web.json_response(
         {
             "finished": False,
             "title": test["title"],
-            "kind": test["kind"],
-            "qdata": qdata_for(test),
+            "kind": tv["kind"],
+            "lang": att_lang(test, att),
+            "qdata": qdata_for(tv),
             "shuffle": test["shuffle"] or 0,
             "seed": f"{code}:{uid}",
             "questions": sorted(key.keys()),
@@ -865,7 +902,7 @@ async def get_file_bytes(bot: Bot, test) -> bytes:
     if test["kind"] in ("text", "quiz"):
         return (test["body"] or "").encode("utf-8")
     os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, test["code"])
+    path = os.path.join(CACHE_DIR, test["code"] + ("_ru" if isinstance(test, dict) else ""))
     if os.path.exists(path):
         with open(path, "rb") as f:
             return f.read()
@@ -886,7 +923,7 @@ async def api_file(request):
         raise web.HTTPForbidden(text="Ruxsat yo'q")
     if att["finished"] and att["result"] and json.loads(att["result"]).get("kicked"):
         raise web.HTTPForbidden(text="Ruxsat yo'q")  # chiqarilgan odamga test qayta ochilmaydi
-    data = await get_file_bytes(request.app["bot"], test)
+    data = await get_file_bytes(request.app["bot"], tview(test, att_lang(test, att)))
     return web.Response(body=data, content_type="application/octet-stream")
 
 
@@ -903,7 +940,7 @@ async def api_qimg(request):
         q = int(d.get("q"))
     except Exception:
         raise web.HTTPBadRequest(text="Noto'g'ri savol")
-    fid = next((x.get("img") for x in (qdata_raw(test) or []) if x["q"] == q), None)
+    fid = next((x.get("img") for x in (qdata_raw(tview(test, att_lang(test, att))) or []) if x["q"] == q), None)
     if not fid:
         raise web.HTTPNotFound(text="Rasm yo'q")
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -1049,6 +1086,8 @@ async def api_info(request):
             "camera_secs": test["camera_secs"] or 7,
             "pilot": (test["camera"] or 0) == 2,
             "cam_req": cam_exempt_status(code, uid),
+            "langs": test["langs"] or "uz",
+            "lang": att["lang"] if att else None,
             "finished": bool(att and att["finished"]),
             "block": None if att else start_block(test, uid),
         }
@@ -1357,6 +1396,16 @@ footer{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1p
   <button class="big ghost" id="closebtn">Yopish</button>
 </div>
 
+<div id="s-lang" class="hidden qwrap">
+  <div class="rhero">
+    <div class="rtitle" id="l-title"></div>
+    <div style="font-size:42px;margin:6px 0">🌐</div>
+    <div class="rverdict">Test tilini tanlang<br><span style="font-weight:500">Выберите язык теста</span></div>
+  </div>
+  <button class="big grad" id="l-uz" style="margin-top:14px">🇺🇿 O'zbekcha</button>
+  <button class="big grad" id="l-ru" style="margin-top:12px">🇷🇺 Русский</button>
+</div>
+
 <div id="s-cam" class="hidden qwrap">
   <div class="rhero">
     <div class="rtitle" id="c-title"></div>
@@ -1419,7 +1468,7 @@ async function api(path, extra) {
   return r.json();
 }
 function show(name) {
-  ["load", "test", "quiz", "cam", "res", "rev"].forEach(n => $("s-" + n).classList.toggle("hidden", n !== name));
+  ["load", "test", "quiz", "cam", "lang", "res", "rev"].forEach(n => $("s-" + n).classList.toggle("hidden", n !== name));
 }
 function toast(t) {
   const el = $("toast"); el.textContent = t; el.classList.remove("hidden");
@@ -2086,7 +2135,17 @@ function stopCam() {
   try { info = await api("/api/info"); } catch (e) { fatal(e.message); return; }
   if (info.block) { fatal(info.block); return; }
   if (info.camera && !info.finished) { if ((await camSetup(info)) === "exempt") info.camera = false; }
-  try { S = await api("/api/start", {cam: !!info.camera}); } catch (e) { stopCam(); fatal(e.message); return; }
+  let lang = info.lang || "";
+  if (info.langs === "uzru" && !info.finished && !lang) {
+    lang = await new Promise(res => {
+      $("l-title").textContent = info.title;
+      $("l-uz").onclick = () => res("uz");
+      $("l-ru").onclick = () => res("ru");
+      show("lang");
+    });
+    show("load");
+  }
+  try { S = await api("/api/start", {cam: !!info.camera, lang: lang}); } catch (e) { stopCam(); fatal(e.message); return; }
   if (S.finished) { stopCam(); showResult(S.result); return; }
   answers = S.answers || {};
   $("title").textContent = S.title;
@@ -2114,8 +2173,12 @@ function stopCam() {
 
 
 # ----------------------------- BOT -----------------------------
+LANG_NAMES = {"uz": "🇺🇿 o'zbekcha", "ru": "🇷🇺 ruscha", "uzru": "🇺🇿🇷🇺 o'zbekcha va ruscha (yechuvchi tanlaydi)"}
+
+
 class Create(StatesGroup):
     title = State()
+    lang = State()
     file = State()
     extras = State()
     img_q = State()
@@ -2183,6 +2246,8 @@ def file_extras_kb():
 
 async def show_file_extras(msg: Message, state: FSMContext, note: str = ""):
     data = await state.get_data()
+    if data.get("stage") == 2:
+        return await finish_stage2(msg, state)
     fw = data.get("fw") or {}
     await state.set_state(Create.extras)
     t = "🧩 <b>Qo'shimchalar</b>"
@@ -2194,6 +2259,8 @@ async def show_file_extras(msg: Message, state: FSMContext, note: str = ""):
 
 async def show_extras(msg: Message, state: FSMContext, note: str = ""):
     data = await state.get_data()
+    if data.get("stage") == 2:
+        return await finish_stage2(msg, state)
     if data.get("kind") != "quiz":
         return await show_file_extras(msg, state, note)
     qs = json.loads(data["questions"])
@@ -2214,6 +2281,8 @@ async def show_extras(msg: Message, state: FSMContext, note: str = ""):
 async def go_key(msg: Message, state: FSMContext):
     data = await state.get_data()
     if data.get("kind") != "quiz":
+        if data.get("langs") == "uzru" and data.get("stage") == 1:
+            return await begin_stage2(msg, state)
         fw = data.get("fw") or {}
         await state.set_state(Create.key)
         note = ""
@@ -2233,6 +2302,8 @@ async def go_key(msg: Message, state: FSMContext):
             f"⚠️ {', '.join(map(str, empty))}-savolda variantlar topilmadi. «✍️ Yozma savol qo'shish» orqali shu raqam bilan "
             "javobini yuboring (yoki matnni tuzatib, testni qaytadan yarating).",
         )
+    if data.get("langs") == "uzru" and data.get("stage") == 1:
+        return await begin_stage2(msg, state)
     if qs and not mcq:  # hammasi yozma savol — kalit kerak emas
         await state.update_data(key=encode_key({n: "#" for n in wnums}))
         await state.set_state(Create.minutes)
@@ -2280,16 +2351,93 @@ async def create_start(m: Message, state: FSMContext):
 @router.message(Create.title, F.text)
 async def create_title(m: Message, state: FSMContext):
     await state.update_data(title=m.text.strip()[:100])
-    await state.set_state(Create.file)
-    await m.answer(
-        "📎 <b>2/4-qadam</b>\n"
-        "Test faylini yuboring (<b>PDF</b> yoki <b>.docx</b>)\n"
-        "yoki testni <b>matn</b> qilib yozib yuboring (uzun bo'lsa, bir necha xabarga bo'lib).\n\n"
-        "Matnni shu ko'rinishda yozsangiz, har bir savol variantlari bilan alohida sahifada chiqadi "
-        "(variant harflari faqat <b>KATTA</b> bo'lsin; har bir savolni alohida xabar qilib yuborsangiz ham bo'ladi, "
-        "xabardagi birinchi raqam shu savolning raqami):\n"
-        "<code>1. Savol matni\nA) variant\nB) variant\nC) variant\nD) variant</code>"
+    await state.set_state(Create.lang)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🇺🇿 Faqat o'zbekcha", callback_data="lg:uz")],
+            [InlineKeyboardButton(text="🇷🇺 Faqat ruscha", callback_data="lg:ru")],
+            [InlineKeyboardButton(text="🇺🇿🇷🇺 Ikkalasi (yechuvchi tanlaydi)", callback_data="lg:uzru")],
+        ]
     )
+    await m.answer("🌐 <b>Test qaysi tilda bo'ladi?</b>", reply_markup=kb)
+
+
+FILE_PROMPT = (
+    "Test faylini yuboring (<b>PDF</b> yoki <b>.docx</b>)\n"
+    "yoki testni <b>matn</b> qilib yozib yuboring (uzun bo'lsa, bir necha xabarga bo'lib).\n\n"
+    "Matnni shu ko'rinishda yozsangiz, har bir savol variantlari bilan alohida sahifada chiqadi "
+    "(variant harflari faqat <b>KATTA</b> bo'lsin; har bir savolni alohida xabar qilib yuborsangiz ham bo'ladi, "
+    "xabardagi birinchi raqam shu savolning raqami):\n"
+    "<code>1. Savol matni\nA) variant\nB) variant\nC) variant\nD) variant</code>"
+)
+
+
+@router.callback_query(F.data.startswith("lg:"), Create.lang)
+async def create_lang(c: CallbackQuery, state: FSMContext):
+    langs = c.data[3:]
+    if langs not in LANG_NAMES:
+        return await c.answer()
+    await state.update_data(langs=langs, stage=1 if langs == "uzru" else 0)
+    await state.set_state(Create.file)
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.answer()
+    head = "🇺🇿 Avval <b>O'ZBEKCHA</b> variantni yuboring.\n\n" if langs == "uzru" else ""
+    await c.message.answer("📎 <b>2/4-qadam</b>\n" + head + FILE_PROMPT)
+
+
+async def begin_stage2(msg: Message, state: FSMContext):
+    data = await state.get_data()
+    c1 = {k: data.get(k) for k in ("kind", "file_id", "body", "questions", "fw")}
+    await state.update_data(c1=c1, stage=2, kind=None, file_id=None, body=None, questions=None, fw={}, parts=[])
+    await state.set_state(Create.file)
+    await msg.answer(
+        "🇷🇺 <b>Endi shu testning RUSCHA variantini yuboring.</b>\n"
+        "Savollar soni, tartibi va variant harflari o'zbekcha bilan bir xil bo'lsin: to'g'ri javoblar kaliti ikkalasi uchun umumiy. "
+        "Yozma savollar va rasmlar o'zbekchadan avtomatik olinadi.\n\n" + FILE_PROMPT
+    )
+
+
+async def finish_stage2(msg: Message, state: FSMContext):
+    """Ruscha variant qabul qilindi: o'zbekcha bilan moslashtirib, ikkalasini birlashtiradi."""
+    data = await state.get_data()
+    c1 = data["c1"]
+    k1, k2 = c1["kind"], data["kind"]
+
+    async def redo(note):
+        await state.update_data(stage=2, kind=None, file_id=None, body=None, questions=None, fw={}, parts=[])
+        await state.set_state(Create.file)
+        await msg.answer("⚠️ " + note + "\n\nRuscha variantni qaytadan yuboring.")
+
+    if (k1 == "quiz") != (k2 == "quiz"):
+        return await redo("Ruscha variant o'zbekchadek formatda bo'lsin: ikkalasi ham savollar ajratilgan matn, yoki ikkalasi ham fayl.")
+    q2json = None
+    if k1 == "quiz":
+        q1 = {q["q"]: q for q in json.loads(c1["questions"])}
+        q2 = {q["q"]: q for q in json.loads(data["questions"])}
+        if set(q1) != set(q2):
+            return await redo(f"Savollar soni mos emas: o'zbekcha {len(q1)} ta, ruscha {len(q2)} ta.")
+        merged = []
+        for n in sorted(q1):
+            a, b = q1[n], q2[n]
+            if a.get("w"):
+                item = {"q": n, "t": b["t"], "o": {}, "w": 1, "a": a.get("a", "")}
+            else:
+                if b.get("w") or set(a["o"].keys()) != set(b["o"].keys()):
+                    return await redo(f"{n}-savolda variantlar o'zbekchadagidek emas (harflari mos kelmadi yoki topilmadi).")
+                item = dict(b)
+            if a.get("img"):
+                item["img"] = a["img"]
+            elif b.get("img"):
+                item["img"] = b["img"]
+            merged.append(item)
+        q2json = json.dumps(merged, ensure_ascii=False)
+    await state.update_data(
+        kind2=k2, file_id2=data.get("file_id"), body2=data.get("body"), questions2=q2json,
+        kind=c1["kind"], file_id=c1["file_id"], body=c1["body"], questions=c1["questions"], fw=c1.get("fw") or {},
+        stage=0, c1=None,
+    )
+    await msg.answer("✅ Ruscha variant qabul qilindi.")
+    await go_key(msg, state)
 
 
 @router.message(Create.file, F.document)
@@ -2509,12 +2657,11 @@ async def create_key(m: Message, state: FSMContext):
                 return await m.answer(f"⚠️ {', '.join(map(str, clash))}-savol yozma savol, kalitda bo'lmasin. Qayta yuboring.")
             key = dict(key)
             key.update({int(n): "#" for n in fw})
-            await state.update_data(
-                questions=json.dumps(
-                    [{"q": int(n), "t": "", "o": {}, "w": 1, "a": a} for n, a in sorted(fw.items(), key=lambda x: int(x[0]))],
-                    ensure_ascii=False,
-                )
+            qj = json.dumps(
+                [{"q": int(n), "t": "", "o": {}, "w": 1, "a": a} for n, a in sorted(fw.items(), key=lambda x: int(x[0]))],
+                ensure_ascii=False,
             )
+            await state.update_data(questions=qj, questions2=qj if data.get("kind2") else None)
     elif data.get("questions"):
         qs = json.loads(data["questions"])
         mcq = sorted(q["q"] for q in qs if not q.get("w"))
@@ -2544,10 +2691,12 @@ async def create_minutes(m: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     code = new_code()
     db.execute(
-        "INSERT INTO tests(code,owner_id,title,file_id,kind,answer_key,minutes,created,body,questions) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO tests(code,owner_id,title,file_id,kind,answer_key,minutes,created,body,questions,"
+        "langs,kind2,file_id2,body2,questions2) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (code, m.from_user.id, data["title"], data["file_id"], data["kind"],
-         data["key"], int(m.text), time.time(), data.get("body"), data.get("questions")),
+         data["key"], int(m.text), time.time(), data.get("body"), data.get("questions"),
+         data.get("langs") or "uz", data.get("kind2"), data.get("file_id2"), data.get("body2"), data.get("questions2")),
     )
     db.commit()
     await state.clear()
@@ -2558,6 +2707,7 @@ async def create_minutes(m: Message, state: FSMContext, bot: Bot):
         f"📌 Nomi: {html.escape(data['title'])}\n"
         f"🔑 Kod: <code>{code}</code>\n"
         f"❓ Savollar: {nq} ta\n"
+        f"🌐 Til: {LANG_NAMES.get(data.get('langs') or 'uz')}\n"
         f"⏱ Vaqt: {m.text} daqiqa\n\n"
         f"🔗 Havola: https://t.me/{me.username}?start={code}\n\n"
         f"⚙️ Boshqarish buyruqlari: /yordam",
@@ -2606,6 +2756,7 @@ async def show_test(m: Message, code: str):
     await m.answer(
         f"📝 <b>{html.escape(test['title'])}</b>\n\n"
         f"❓ Savollar: {nq} ta\n"
+        f"🌐 Til: {LANG_NAMES.get(test['langs'] or 'uz')}\n"
         f"⏱ Vaqt: {test['minutes']} daqiqa\n"
         f"⚠️ Ilovadan chiqsangiz -1 ball ayriladi\n\n{status}",
         reply_markup=kb,
@@ -2677,7 +2828,7 @@ def active_view(code: str, note: str = ""):
         pen = f" | jarima -{r['penalties'] * PENALTY}" if r["penalties"] else ""
         cam = f" | 📷 {r['face_n']}×" if r["face_n"] else ""
         lines.append(
-            f"• <b>{html.escape(name)}</b> — {st}\n"
+            f"• {lflag(test, r)}<b>{html.escape(name)}</b> — {st}\n"
             f"   ⏱ {fmt_left(time_left(test, r))} | ✍️ {done}/{total}{pen}{cam}"
         )
         kb.append([InlineKeyboardButton(text=f"❌ {name[:24]}", callback_data=f"kick:{code}:{r['user_id']}")])
@@ -2831,7 +2982,7 @@ async def results(m: Message, command: CommandObject):
             + (" (chiqarilgan)" if r["result"] and json.loads(r["result"]).get("kicked") else "")
             if r["finished"] else "yechmoqda..."
         )
-        lines.append(f"{i}. {html.escape(r['name'] or '')} — {st}")
+        lines.append(f"{i}. {lflag(test, r)}{html.escape(r['name'] or '')} — {st}")
     await m.answer(f"📊 <b>{html.escape(test['title'])}</b>\n\n" + "\n".join(lines))
 
 
@@ -2892,7 +3043,7 @@ async def export_cmd(m: Message, command: CommandObject):
         return await m.answer("Hali hech kim yechmagan.")
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
-    w.writerow(["№", "Ism", "To'g'ri", "Jami", "Foiz", "Jarima", "Ball", "Holat", "Boshlagan", "Tugatgan", "Sarflangan (daq)", "Kamera (marta)"])
+    w.writerow(["№", "Ism", "To'g'ri", "Jami", "Foiz", "Jarima", "Ball", "Holat", "Boshlagan", "Tugatgan", "Sarflangan (daq)", "Kamera (marta)", "Til"])
     for i, a in enumerate(rows, 1):
         res = json.loads(a["result"]) if a["result"] else {}
         if a["finished"]:
@@ -2900,9 +3051,9 @@ async def export_cmd(m: Message, command: CommandObject):
             pct = round(a["score"] / a["total"] * 100) if a["total"] else 0
             spent = round((a["finished_at"] - a["started"]) / 60, 1) if a["finished_at"] else ""
             row = [a["correct"], a["total"], pct, a["penalties"] * PENALTY, a["score"], holat,
-                   fmt_dt(a["started"]), fmt_dt(a["finished_at"]) if a["finished_at"] else "", spent, a["face_n"] or 0]
+                   fmt_dt(a["started"]), fmt_dt(a["finished_at"]) if a["finished_at"] else "", spent, a["face_n"] or 0, (a["lang"] or "uz").upper()]
         else:
-            row = ["", "", "", a["penalties"] * PENALTY, "", "yechmoqda", fmt_dt(a["started"]), "", "", a["face_n"] or 0]
+            row = ["", "", "", a["penalties"] * PENALTY, "", "yechmoqda", fmt_dt(a["started"]), "", "", a["face_n"] or 0, (a["lang"] or "uz").upper()]
         w.writerow([i, csv_safe(a["name"])] + row)
     data = ("\ufeff" + buf.getvalue()).encode("utf-8")
     await m.answer_document(
@@ -2929,7 +3080,7 @@ async def rating_cmd(m: Message, command: CommandObject):
     for i, a in enumerate(rows):
         pct = round(a["score"] / a["total"] * 100) if a["total"] else 0
         mark = medals[i] if i < 3 else f"{i + 1}."
-        lines.append(f"{mark} {html.escape(a['name'] or '')} — <b>{a['score']}/{a['total']}</b> ({pct}%)")
+        lines.append(f"{mark} {lflag(test, a)}{html.escape(a['name'] or '')} — <b>{a['score']}/{a['total']}</b> ({pct}%)")
     await m.answer(f"🏆 <b>{html.escape(test['title'])}</b> reytingi\n\n" + "\n".join(lines))
 
 
@@ -2996,11 +3147,13 @@ async def copy_cmd(m: Message, command: CommandObject, bot: Bot):
     code, test, _ = r
     new = new_code()
     db.execute(
-        "INSERT INTO tests(code,owner_id,title,file_id,kind,answer_key,minutes,created,body,questions,shuffle,camera,camera_secs) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO tests(code,owner_id,title,file_id,kind,answer_key,minutes,created,body,questions,shuffle,camera,camera_secs,"
+        "langs,kind2,file_id2,body2,questions2) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (new, test["owner_id"], (test["title"] + " (nusxa)")[:100], test["file_id"], test["kind"],
          test["answer_key"], test["minutes"], time.time(), test["body"], test["questions"], test["shuffle"] or 0,
-         test["camera"] or 0, test["camera_secs"] or 7),
+         test["camera"] or 0, test["camera_secs"] or 7,
+         test["langs"] or "uz", test["kind2"], test["file_id2"], test["body2"], test["questions2"]),
     )
     db.commit()
     me = await bot.get_me()
